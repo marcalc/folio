@@ -166,7 +166,7 @@ static bool missingDisplay(const PreQtArgs &args) {
     bool xcb = args.platform.isEmpty();
     bool wayland = args.platform.isEmpty() && (waylandDisplay || qgetenv("XDG_SESSION_TYPE") == "wayland");
     for (const auto &plugin : args.platform.split(';')) {
-        const auto name = plugin.split(':').first();
+        const auto name = plugin.split(':').first().toLower();
         if (name == "xcb")
             xcb = true;
         else if (name.startsWith("wayland"))

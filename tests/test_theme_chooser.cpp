@@ -1449,6 +1449,7 @@ private slots:
         }
 
         for (const auto &args : {QStringList{}, QStringList{"--unknown-flag"},
+                                 QStringList{"-platform", "Wayland;XCB", "--version"},
                                  QStringList{"-platform", "wayland;xcb", "chooser"}}) {
             const auto r = run(args, true);
             QVERIFY(r.finished);
