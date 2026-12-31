@@ -161,21 +161,29 @@ static PreQtArgs parsePreQtArgs(int argc, char *argv[]) {
 }
 
 static bool missingDisplay(const PreQtArgs &args) {
-    if (args.displaySpecified || !qEnvironmentVariableIsEmpty("DISPLAY")
-        || !qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY") || !qEnvironmentVariableIsEmpty("WAYLAND_SOCKET"))
-        return false;
-
-    // Omarchy sets wayland;xcb. Other backends like offscreen need neither display.
-    bool wayland = args.platform.isEmpty() && qgetenv("XDG_SESSION_TYPE") == "wayland";
+    // Qt chooses from the session unless a platform or fallback list was specified.
+    const bool waylandDisplay = !qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY");
+    bool xcb = args.platform.isEmpty();
+    bool wayland = args.platform.isEmpty() && (waylandDisplay || qgetenv("XDG_SESSION_TYPE") == "wayland");
     for (const auto &plugin : args.platform.split(';')) {
         const auto name = plugin.split(':').first();
-        if (name.startsWith("wayland"))
+        if (name == "xcb")
+            xcb = true;
+        else if (name.startsWith("wayland"))
             wayland = true;
-        else if (!name.isEmpty() && name != "xcb")
-            return false;
+        else if (!name.isEmpty())
+            return false; // e.g. offscreen
     }
+
+    if (xcb && (args.displaySpecified || !qEnvironmentVariableIsEmpty("DISPLAY")))
+        return false;
+    if (!wayland)
+        return true;
+    if (waylandDisplay || !qEnvironmentVariableIsEmpty("WAYLAND_SOCKET"))
+        return false;
+
     // Without WAYLAND_DISPLAY, libwayland tries the default socket.
-    return !wayland || !QFileInfo::exists(qEnvironmentVariable("XDG_RUNTIME_DIR") + "/wayland-0");
+    return !QFileInfo::exists(qEnvironmentVariable("XDG_RUNTIME_DIR") + "/wayland-0");
 }
 
 static void setUp(QGuiApplication &app) {
