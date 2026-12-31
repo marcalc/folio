@@ -1416,6 +1416,9 @@ private slots:
             if (headless) {
                 env.remove("DISPLAY");
                 env.remove("WAYLAND_DISPLAY");
+                env.remove("WAYLAND_SOCKET");
+                env.remove("XDG_SESSION_TYPE");
+                env.remove("XDG_RUNTIME_DIR");
                 env.remove("QT_QPA_PLATFORM");
             } else {
                 env.insert("QT_QPA_PLATFORM", "offscreen");
@@ -1441,6 +1444,16 @@ private slots:
             QVERIFY2(r.out.contains("usage: folio"), r.out.constData());
             QVERIFY2(r.out.contains("--help"), r.out.constData());
             QVERIFY2(r.err.isEmpty(), r.err.constData());
+        }
+
+        for (const auto &args : {QStringList{}, QStringList{"--unknown-flag"},
+                                 QStringList{"-platform", "wayland;xcb", "chooser"}}) {
+            const auto r = run(args, true);
+            QVERIFY(r.finished);
+            QCOMPARE(r.code, 1);
+            QVERIFY(r.out.isEmpty());
+            QVERIFY2(r.err.contains("no display"), r.err.constData());
+            QVERIFY2(r.err.contains("usage: folio"), r.err.constData());
         }
 
         // Qt's own flags (like `-platform offscreen`) are stripped by QGuiApplication
