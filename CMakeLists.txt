@@ -42,12 +42,8 @@ target_include_directories(folio_core PUBLIC src)
 target_link_libraries(folio_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus Qt6::Concurrent
   PkgConfig::GIO PkgConfig::FONTCONFIG ZLIB::ZLIB)
-if(TARGET Qt6::GuiPrivate)
-  target_link_libraries(folio_core PUBLIC Qt6::GuiPrivate)
-  target_compile_definitions(folio_core PUBLIC FOLIO_HAVE_GUI_PRIVATE=1)
-endif()
 if(WAYLAND_CLIENT_FOUND AND TARGET Qt6::GuiPrivate)
-  target_link_libraries(folio_core PUBLIC PkgConfig::WAYLAND_CLIENT)
+  target_link_libraries(folio_core PUBLIC Qt6::GuiPrivate PkgConfig::WAYLAND_CLIENT)
   target_compile_definitions(folio_core PRIVATE FOLIO_WAYLAND_FOREIGN=1)
   message(STATUS "Wayland xdg-foreign-v2 transient-parent support: enabled")
 elseif(WAYLAND_CLIENT_FOUND)
@@ -90,6 +86,10 @@ qt_add_resources(folio_core "folio_assets"
 
 add_executable(folio src/main.cpp)
 target_link_libraries(folio PRIVATE folio_core)
+if(TARGET Qt6::GuiPrivate)
+  target_link_libraries(folio PRIVATE Qt6::GuiPrivate)
+  target_compile_definitions(folio PRIVATE FOLIO_HAVE_GUI_PRIVATE=1)
+endif()
 
 # Where an installed Folio finds its bundled plugins: /usr/share/folio/plugins
 # for the usual -DCMAKE_INSTALL_PREFIX=/usr.
