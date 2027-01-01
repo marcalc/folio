@@ -42,8 +42,12 @@ target_include_directories(folio_core PUBLIC src)
 target_link_libraries(folio_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus Qt6::Concurrent
   PkgConfig::GIO PkgConfig::FONTCONFIG ZLIB::ZLIB)
+if(TARGET Qt6::GuiPrivate)
+  target_link_libraries(folio_core PUBLIC Qt6::GuiPrivate)
+  target_compile_definitions(folio_core PUBLIC FOLIO_HAVE_GUI_PRIVATE=1)
+endif()
 if(WAYLAND_CLIENT_FOUND AND TARGET Qt6::GuiPrivate)
-  target_link_libraries(folio_core PUBLIC Qt6::GuiPrivate PkgConfig::WAYLAND_CLIENT)
+  target_link_libraries(folio_core PUBLIC PkgConfig::WAYLAND_CLIENT)
   target_compile_definitions(folio_core PRIVATE FOLIO_WAYLAND_FOREIGN=1)
   message(STATUS "Wayland xdg-foreign-v2 transient-parent support: enabled")
 elseif(WAYLAND_CLIENT_FOUND)
@@ -130,7 +134,7 @@ install(FILES share/folio.desktop share/folio-chooser.desktop DESTINATION ${CMAK
 install(FILES share/folio.portal DESTINATION ${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal/portals)
 # D-Bus starts the chooser and FileManager1 by their full path, so it's the
 # one this install puts folio at, not the /usr/bin the source names.
-foreach(service org.freedesktop.impl.portal.desktop.folio.service org.omarchy.folio.FileManager1.service)
+foreach(service org.freedesktop.impl.portal.desktop.folio.service org.freedesktop.FileManager1.service)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/share/${service}")
   file(READ "share/${service}" service_body)
   string(REPLACE "/usr/bin/folio" "${CMAKE_INSTALL_FULL_BINDIR}/folio" service_body "${service_body}")

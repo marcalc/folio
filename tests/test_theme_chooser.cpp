@@ -1,6 +1,8 @@
 #include "test_helpers.h"
 
+#include <QDBusAbstractAdaptor>
 #include <QDBusConnection>
+#include <QDBusConnectionInterface>
 #include <QDBusMetaType>
 #include <QDBusServer>
 #include <QFontDatabase>
@@ -12,6 +14,8 @@
 #include <QLocalSocket>
 #include <QQmlPropertyMap>
 #include <QSignalSpy>
+#include <QStandardPaths>
+#include <QTcpServer>
 
 #include <cmath>
 
@@ -39,6 +43,31 @@ public:
 
 public slots:
     void Take(const QVariantMap &options) { received << options; }
+};
+
+class HostPortalRegistryMock : public QDBusAbstractAdaptor {
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.host.portal.Registry")
+
+public:
+    explicit HostPortalRegistryMock(QObject *parent) : QDBusAbstractAdaptor(parent) {}
+    QStringList registeredApps;
+    QSet<QString> seenSenders;
+    QDBusConnection bus = QDBusConnection::sessionBus();
+
+public slots:
+    void Register(const QString &appId, const QVariantMap &, const QDBusMessage &message)
+    {
+        registeredApps << appId;
+        if (seenSenders.contains(message.service())) {
+            message.setDelayedReply(true);
+            bus.send(message.createErrorReply(
+                QStringLiteral("org.freedesktop.portal.Error.Failed"),
+                QStringLiteral("Could not register app ID: Connection already associated with an application ID")));
+            return;
+        }
+        seenSenders.insert(message.service());
+    }
 };
 
 // Options as an app's call brings them to the chooser: sent over a D-Bus
@@ -3317,6 +3346,133 @@ private slots:
         QPointer<QQuickWindow> closingSingle(singleWin);
         singleWin->close();
         QTRY_VERIFY(!closingSingle);
+    }
+
+    void portalClientStartupSkippedAcrossModes()
+    {
+        const QString dbusDaemon = QStandardPaths::findExecutable(QStringLiteral("dbus-daemon"));
+        if (dbusDaemon.isEmpty())
+            QSKIP("dbus-daemon is not installed");
+
+        const QString folio = QCoreApplication::applicationDirPath() + "/folio";
+        QVERIFY2(QFileInfo::exists(folio), qPrintable("missing binary: " + folio));
+
+        QProcess daemon;
+        daemon.start(dbusDaemon, {QStringLiteral("--session"), QStringLiteral("--print-address=1"), QStringLiteral("--nofork")});
+        QVERIFY2(daemon.waitForStarted(5000), "dbus-daemon failed to start");
+        const auto stopDaemon = qScopeGuard([&] {
+            if (daemon.state() != QProcess::NotRunning) {
+                daemon.terminate();
+                if (!daemon.waitForFinished(2000)) {
+                    daemon.kill();
+                    daemon.waitForFinished(1000);
+                }
+            }
+        });
+
+        QByteArray addressBuf;
+        QTRY_VERIFY_WITH_TIMEOUT([&] {
+            addressBuf += daemon.readAllStandardOutput();
+            return addressBuf.contains('\n');
+        }(), 5000);
+        const QString busAddress = QString::fromUtf8(addressBuf.split('\n').first().trimmed());
+        QVERIFY2(!busAddress.isEmpty(), "dbus-daemon printed an empty session bus address");
+
+        const QString connName = QStringLiteral("folio-portal-registry-test");
+        const auto disconnectBus = qScopeGuard([&] { QDBusConnection::disconnectFromBus(connName); });
+        {
+            QDBusConnection bus = QDBusConnection::connectToBus(busAddress, connName);
+            QVERIFY2(bus.isConnected(), qPrintable(bus.lastError().message()));
+
+            QObject portalRoot;
+            auto *registry = new HostPortalRegistryMock(&portalRoot);
+            registry->bus = bus;
+            QVERIFY(bus.registerObject(QStringLiteral("/org/freedesktop/portal/desktop"), &portalRoot));
+
+            auto platformArg = []() -> QString {
+                QTcpServer probe;
+                if (probe.listen(QHostAddress::LocalHost, 0)) {
+                    const quint16 port = probe.serverPort();
+                    probe.close();
+                    return QStringLiteral("vnc:port=%1").arg(port);
+                }
+                return QStringLiteral("offscreen");
+            };
+
+            auto spawnFolio = [&](const QStringList &modeArgs) {
+                auto proc = std::make_unique<QProcess>();
+                QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+                env.remove(QStringLiteral("DISPLAY"));
+                env.remove(QStringLiteral("WAYLAND_DISPLAY"));
+                env.remove(QStringLiteral("QT_QPA_PLATFORM"));
+                env.remove(QStringLiteral("QT_NO_XDG_DESKTOP_PORTAL"));
+                env.insert(QStringLiteral("XDG_CURRENT_DESKTOP"), QStringLiteral("Hyprland"));
+                env.insert(QStringLiteral("DBUS_SESSION_BUS_ADDRESS"), busAddress);
+                env.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
+                proc->setProcessEnvironment(env);
+                QStringList fullArgs{QStringLiteral("-platform"), platformArg()};
+                fullArgs += modeArgs;
+                proc->start(folio, fullArgs);
+                return proc;
+            };
+
+            // 1. Boot activation order: xdg-desktop-portal activates `folio chooser`
+            //    before owning `org.freedesktop.portal.Desktop`, then acquires the name.
+            {
+                auto chooserProc = spawnFolio({QStringLiteral("chooser")});
+                const auto stopChooser = qScopeGuard([&] {
+                    if (chooserProc->state() != QProcess::NotRunning) {
+                        chooserProc->terminate();
+                        if (!chooserProc->waitForFinished(2000)) {
+                            chooserProc->kill();
+                            chooserProc->waitForFinished(1000);
+                        }
+                    }
+                });
+                QVERIFY(chooserProc->waitForStarted(5000));
+                QTRY_VERIFY_WITH_TIMEOUT(
+                    bus.interface()->isServiceRegistered(QStringLiteral("org.freedesktop.impl.portal.desktop.folio")), 5000);
+
+                // Acquire org.freedesktop.portal.Desktop after chooser is running,
+                // triggering NameOwnerChanged on the session bus.
+                QVERIFY(bus.registerService(QStringLiteral("org.freedesktop.portal.Desktop")));
+                QTest::qWait(200);
+
+                chooserProc->terminate();
+                QVERIFY(chooserProc->waitForFinished(3000));
+                const QByteArray err = chooserProc->readAllStandardError();
+                QVERIFY2(!err.contains("Failed to register with host portal"), err.constData());
+                QCOMPARE(registry->registeredApps, QStringList());
+            }
+
+            // 2. Cold FileManager1 activation (`folio --file-manager-service`) also skips
+            //    Qt's portal client registration.
+            {
+                QVERIFY(bus.unregisterService(QStringLiteral("org.freedesktop.portal.Desktop")));
+                auto fmProc = spawnFolio({QStringLiteral("--file-manager-service")});
+                const auto stopFm = qScopeGuard([&] {
+                    if (fmProc->state() != QProcess::NotRunning) {
+                        fmProc->terminate();
+                        if (!fmProc->waitForFinished(2000)) {
+                            fmProc->kill();
+                            fmProc->waitForFinished(1000);
+                        }
+                    }
+                });
+                QVERIFY(fmProc->waitForStarted(5000));
+                QTRY_VERIFY_WITH_TIMEOUT(
+                    bus.interface()->isServiceRegistered(QStringLiteral("org.freedesktop.FileManager1")), 5000);
+
+                QVERIFY(bus.registerService(QStringLiteral("org.freedesktop.portal.Desktop")));
+                QTest::qWait(200);
+
+                fmProc->terminate();
+                QVERIFY(fmProc->waitForFinished(3000));
+                const QByteArray err = fmProc->readAllStandardError();
+                QVERIFY2(!err.contains("Failed to register with host portal"), err.constData());
+                QCOMPARE(registry->registeredApps, QStringList());
+            }
+        }
     }
 };
 
