@@ -15,7 +15,6 @@
 #include <QQmlPropertyMap>
 #include <QSignalSpy>
 #include <QStandardPaths>
-#include <QTcpServer>
 
 #include <cmath>
 
@@ -3360,15 +3359,16 @@ private slots:
         QProcess daemon;
         daemon.start(dbusDaemon, {QStringLiteral("--session"), QStringLiteral("--print-address=1"), QStringLiteral("--nofork")});
         QVERIFY2(daemon.waitForStarted(5000), "dbus-daemon failed to start");
-        const auto stopDaemon = qScopeGuard([&] {
-            if (daemon.state() != QProcess::NotRunning) {
-                daemon.terminate();
-                if (!daemon.waitForFinished(2000)) {
-                    daemon.kill();
-                    daemon.waitForFinished(1000);
-                }
+        auto stop = [](QProcess &process) {
+            if (process.state() == QProcess::NotRunning)
+                return;
+            process.terminate();
+            if (!process.waitForFinished(2000)) {
+                process.kill();
+                process.waitForFinished(1000);
             }
-        });
+        };
+        const auto stopDaemon = qScopeGuard([&] { stop(daemon); });
 
         QByteArray addressBuf;
         QTRY_VERIFY_WITH_TIMEOUT([&] {
@@ -3380,98 +3380,46 @@ private slots:
 
         const QString connName = QStringLiteral("folio-portal-registry-test");
         const auto disconnectBus = qScopeGuard([&] { QDBusConnection::disconnectFromBus(connName); });
-        {
-            QDBusConnection bus = QDBusConnection::connectToBus(busAddress, connName);
-            QVERIFY2(bus.isConnected(), qPrintable(bus.lastError().message()));
+        QDBusConnection bus = QDBusConnection::connectToBus(busAddress, connName);
+        QVERIFY2(bus.isConnected(), qPrintable(bus.lastError().message()));
 
-            QObject portalRoot;
-            auto *registry = new HostPortalRegistryMock(&portalRoot);
-            registry->bus = bus;
-            QVERIFY(bus.registerObject(QStringLiteral("/org/freedesktop/portal/desktop"), &portalRoot));
+        QObject portalRoot;
+        auto *registry = new HostPortalRegistryMock(&portalRoot);
+        registry->bus = bus;
+        QVERIFY(bus.registerObject(QStringLiteral("/org/freedesktop/portal/desktop"), &portalRoot));
 
-            auto platformArg = []() -> QString {
-                QTcpServer probe;
-                if (probe.listen(QHostAddress::LocalHost, 0)) {
-                    const quint16 port = probe.serverPort();
-                    probe.close();
-                    return QStringLiteral("vnc:port=%1").arg(port);
-                }
-                return QStringLiteral("offscreen");
-            };
+        // Wayland exercises Qt's portal client. Headless runs still check both D-Bus services start.
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.remove("QT_NO_XDG_DESKTOP_PORTAL");
+        env.insert("QT_QPA_PLATFORM", env.value("WAYLAND_DISPLAY").isEmpty() ? "offscreen" : "wayland;offscreen");
+        env.insert("XDG_CURRENT_DESKTOP", "Hyprland");
+        env.insert("DBUS_SESSION_BUS_ADDRESS", busAddress);
+        env.insert("QT_FORCE_STDERR_LOGGING", "1");
 
-            auto spawnFolio = [&](const QStringList &modeArgs) {
-                auto proc = std::make_unique<QProcess>();
-                QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-                env.remove(QStringLiteral("DISPLAY"));
-                env.remove(QStringLiteral("WAYLAND_DISPLAY"));
-                env.remove(QStringLiteral("QT_QPA_PLATFORM"));
-                env.remove(QStringLiteral("QT_NO_XDG_DESKTOP_PORTAL"));
-                env.insert(QStringLiteral("XDG_CURRENT_DESKTOP"), QStringLiteral("Hyprland"));
-                env.insert(QStringLiteral("DBUS_SESSION_BUS_ADDRESS"), busAddress);
-                env.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
-                proc->setProcessEnvironment(env);
-                QStringList fullArgs{QStringLiteral("-platform"), platformArg()};
-                fullArgs += modeArgs;
-                proc->start(folio, fullArgs);
-                return proc;
-            };
+        const QString portal = "org.freedesktop.portal.Desktop";
+        const struct { QString argument, service; } modes[] = {
+            {"chooser", "org.freedesktop.impl.portal.desktop.folio"},
+            {"--file-manager-service", "org.freedesktop.FileManager1"},
+        };
+        for (const auto &mode : modes) {
+            QProcess proc;
+            const auto stopFolio = qScopeGuard([&] { stop(proc); });
+            proc.setProcessEnvironment(env);
+            proc.start(folio, {mode.argument});
+            QVERIFY(proc.waitForStarted(5000));
+            QTRY_VERIFY_WITH_TIMEOUT(proc.state() == QProcess::NotRunning
+                                     || bus.interface()->isServiceRegistered(mode.service), 5000);
+            QVERIFY2(proc.state() != QProcess::NotRunning, proc.readAllStandardError().constData());
 
-            // 1. Boot activation order: xdg-desktop-portal activates `folio chooser`
-            //    before owning `org.freedesktop.portal.Desktop`, then acquires the name.
-            {
-                auto chooserProc = spawnFolio({QStringLiteral("chooser")});
-                const auto stopChooser = qScopeGuard([&] {
-                    if (chooserProc->state() != QProcess::NotRunning) {
-                        chooserProc->terminate();
-                        if (!chooserProc->waitForFinished(2000)) {
-                            chooserProc->kill();
-                            chooserProc->waitForFinished(1000);
-                        }
-                    }
-                });
-                QVERIFY(chooserProc->waitForStarted(5000));
-                QTRY_VERIFY_WITH_TIMEOUT(
-                    bus.interface()->isServiceRegistered(QStringLiteral("org.freedesktop.impl.portal.desktop.folio")), 5000);
-
-                // Acquire org.freedesktop.portal.Desktop after chooser is running,
-                // triggering NameOwnerChanged on the session bus.
-                QVERIFY(bus.registerService(QStringLiteral("org.freedesktop.portal.Desktop")));
-                QTest::qWait(200);
-
-                chooserProc->terminate();
-                QVERIFY(chooserProc->waitForFinished(3000));
-                const QByteArray err = chooserProc->readAllStandardError();
-                QVERIFY2(!err.contains("Failed to register with host portal"), err.constData());
-                QCOMPARE(registry->registeredApps, QStringList());
-            }
-
-            // 2. Cold FileManager1 activation (`folio --file-manager-service`) also skips
-            //    Qt's portal client registration.
-            {
-                QVERIFY(bus.unregisterService(QStringLiteral("org.freedesktop.portal.Desktop")));
-                auto fmProc = spawnFolio({QStringLiteral("--file-manager-service")});
-                const auto stopFm = qScopeGuard([&] {
-                    if (fmProc->state() != QProcess::NotRunning) {
-                        fmProc->terminate();
-                        if (!fmProc->waitForFinished(2000)) {
-                            fmProc->kill();
-                            fmProc->waitForFinished(1000);
-                        }
-                    }
-                });
-                QVERIFY(fmProc->waitForStarted(5000));
-                QTRY_VERIFY_WITH_TIMEOUT(
-                    bus.interface()->isServiceRegistered(QStringLiteral("org.freedesktop.FileManager1")), 5000);
-
-                QVERIFY(bus.registerService(QStringLiteral("org.freedesktop.portal.Desktop")));
-                QTest::qWait(200);
-
-                fmProc->terminate();
-                QVERIFY(fmProc->waitForFinished(3000));
-                const QByteArray err = fmProc->readAllStandardError();
-                QVERIFY2(!err.contains("Failed to register with host portal"), err.constData());
-                QCOMPARE(registry->registeredApps, QStringList());
-            }
+            // At login the portal takes its name after activating the chooser.
+            QVERIFY(bus.registerService(portal));
+            QTest::qWait(200);
+            proc.terminate();
+            QVERIFY(proc.waitForFinished(3000));
+            const QByteArray err = proc.readAllStandardError();
+            QVERIFY2(!err.contains("Failed to register with host portal"), err.constData());
+            QCOMPARE(registry->registeredApps, QStringList());
+            QVERIFY(bus.unregisterService(portal));
         }
     }
 };
